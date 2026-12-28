@@ -3,6 +3,7 @@ package ir.chesselo;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
@@ -46,6 +47,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -67,12 +71,6 @@ public class ChessElo implements ModInitializer {
 
         Player(String name) { this.name = name; }
 
-        Player copy() {
-            Player p = new Player(name);
-            p.rating = rating; p.wins = wins; p.losses = losses; p.draws = draws;
-            return p;
-        }
-
         MutableText line(Formatting nameColor) {
             return text(name, nameColor, Formatting.BOLD)
                 .append(text("  " + rating, Formatting.YELLOW, Formatting.BOLD))
@@ -82,10 +80,25 @@ public class ChessElo implements ModInitializer {
         }
     }
 
+    /** One rated game, as stored in the history file. score: 1 = white won, 0 = black won, 0.5 = draw. */
+    static class Game {
+        long time;
+        String white, black;
+        double score;
+        int delta; // rating change for white
+
+        String winnerText() {
+            return score == 1.0 ? white + " won" : score == 0.0 ? black + " won" : "draw";
+        }
+    }
+
+    private static final DateTimeFormatter DATE =
+        DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.of("Asia/Tehran"));
+    private final Path historyFile = FabricLoader.getInstance().getConfigDir().resolve("chesselo-history.json");
+    private List<Game> history = new ArrayList<>();
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("chesselo.json");
     private Map<String, Player> players = new TreeMap<>();
-    private Map<String, Player> beforeLast; // for /elo undo
 
     // sidebar: lines currently shown to each player, and players who hid it
     private final Map<UUID, List<String>> shown = new HashMap<>();
@@ -130,6 +143,16 @@ public class ChessElo implements ModInitializer {
                         .then(literal("black").executes(c -> result(c, 0.0)))
                         .then(literal("draw").executes(c -> result(c, 0.5))))))
                 .then(literal("undo").requires(s -> s.hasPermissionLevel(2)).executes(this::undo))
+                .then(literal("history")
+                    .executes(c -> showHistory(c, c.getSource().getPlayerOrThrow().getGameProfile().getName()))
+                    .then(playerArg("player")
+                        .executes(c -> showHistory(c, StringArgumentType.getString(c, "player")))))
+                .then(literal("set").requires(s -> s.hasPermissionLevel(2))
+                    .then(playerArg("player").then(argument("rating", IntegerArgumentType.integer(100, 4000))
+                        .executes(this::setRating))))
+                .then(literal("reset").requires(s -> s.hasPermissionLevel(2))
+                    .executes(this::resetWarning)
+                    .then(literal("confirm").executes(this::reset)))
         ));
     }
 
@@ -332,9 +355,6 @@ public class ChessElo implements ModInitializer {
             c.getSource().sendError(Text.literal("White and black must be different players."));
             return 0;
         }
-        Map<String, Player> snapshot = new TreeMap<>();
-        players.forEach((k, p) -> snapshot.put(k, p.copy()));
-
         Player white = players.computeIfAbsent(key(whiteName), k -> new Player(whiteName));
         Player black = players.computeIfAbsent(key(blackName), k -> new Player(blackName));
         int delta = EloMath.change(white.rating, black.rating, score);
@@ -344,7 +364,13 @@ public class ChessElo implements ModInitializer {
         else if (score == 0.0) { black.wins++; white.losses++; }
         else { white.draws++; black.draws++; }
 
-        beforeLast = snapshot;
+        Game game = new Game();
+        game.time = System.currentTimeMillis();
+        game.white = white.name;
+        game.black = black.name;
+        game.score = score;
+        game.delta = delta;
+        history.add(game);
         save(c);
         MutableText message = text("♚ CHESS  ", Formatting.GOLD, Formatting.BOLD)
             .append(side(white, delta, score))
@@ -387,33 +413,115 @@ public class ChessElo implements ModInitializer {
     }
 
     private int undo(CommandContext<ServerCommandSource> c) {
-        if (beforeLast == null) {
+        if (history.isEmpty()) {
             c.getSource().sendError(Text.literal("Nothing to undo."));
             return 0;
         }
-        players = beforeLast;
-        beforeLast = null;
+        Game game = history.remove(history.size() - 1);
+        Player white = players.get(key(game.white));
+        Player black = players.get(key(game.black));
+        if (white != null) {
+            white.rating -= game.delta;
+            if (game.score == 1.0) white.wins--;
+            else if (game.score == 0.0) white.losses--;
+            else white.draws--;
+        }
+        if (black != null) {
+            black.rating += game.delta;
+            if (game.score == 0.0) black.wins--;
+            else if (game.score == 1.0) black.losses--;
+            else black.draws--;
+        }
+        players.values().removeIf(p -> p.rating == 1200 && p.wins + p.losses + p.draws == 0);
         save(c);
-        reply(c, text("Last result removed.", Formatting.YELLOW, Formatting.BOLD));
+        reply(c, text("Removed: " + game.white + " vs " + game.black + " (" + game.winnerText() + ")",
+            Formatting.YELLOW, Formatting.BOLD));
+        return 1;
+    }
+
+    private int showHistory(CommandContext<ServerCommandSource> c, String name) {
+        String wanted = key(name);
+        reply(c, text("\u265a Last games of " + name, Formatting.GOLD, Formatting.BOLD));
+        int count = 0;
+        for (int i = history.size() - 1; i >= 0 && count < 10; i--) {
+            Game game = history.get(i);
+            boolean isWhite = key(game.white).equals(wanted);
+            if (!isWhite && !key(game.black).equals(wanted)) continue;
+            double score = isWhite ? game.score : 1.0 - game.score;
+            int delta = isWhite ? game.delta : -game.delta;
+            Formatting color = score == 1.0 ? Formatting.GREEN : score == 0.0 ? Formatting.RED : Formatting.GRAY;
+            String label = score == 1.0 ? "WIN " : score == 0.0 ? "LOSE" : "DRAW";
+            reply(c, text(DATE.format(Instant.ofEpochMilli(game.time)) + "  ", Formatting.DARK_GRAY)
+                .append(text(label, color, Formatting.BOLD))
+                .append(text("  vs " + (isWhite ? game.black : game.white), Formatting.WHITE))
+                .append(text(isWhite ? "  (white)  " : "  (black)  ", Formatting.GRAY))
+                .append(text(delta > 0 ? "+" + delta : String.valueOf(delta), color)));
+            count++;
+        }
+        if (count == 0) reply(c, text("No games recorded.", Formatting.GRAY));
+        return 1;
+    }
+
+    private int setRating(CommandContext<ServerCommandSource> c) {
+        String name = StringArgumentType.getString(c, "player");
+        Player p = players.computeIfAbsent(key(name), k -> new Player(name));
+        p.rating = IntegerArgumentType.getInteger(c, "rating");
+        save(c);
+        reply(c, text(p.name + " is now " + p.rating + " Elo.", Formatting.GREEN, Formatting.BOLD));
+        return 1;
+    }
+
+    private int resetWarning(CommandContext<ServerCommandSource> c) {
+        reply(c, text("This erases ALL ratings and history. Type /elo reset confirm",
+            Formatting.RED, Formatting.BOLD));
+        return 1;
+    }
+
+    private int reset(CommandContext<ServerCommandSource> c) {
+        String stamp = String.valueOf(System.currentTimeMillis());
+        try {
+            if (Files.exists(file)) Files.copy(file, file.resolveSibling("chesselo-backup-" + stamp + ".json"));
+            if (Files.exists(historyFile)) {
+                Files.copy(historyFile, file.resolveSibling("chesselo-history-backup-" + stamp + ".json"));
+            }
+        } catch (IOException e) {
+            c.getSource().sendError(Text.literal("Backup failed, nothing was reset: " + e.getMessage()));
+            return 0;
+        }
+        players.clear();
+        history.clear();
+        save(c);
+        reply(c, text("All ratings reset. A backup is in the config folder.", Formatting.YELLOW, Formatting.BOLD));
         return 1;
     }
 
     private void load() {
-        if (!Files.exists(file)) return;
         try {
-            String json = Files.readString(file, StandardCharsets.UTF_8);
-            Map<String, Player> data = gson.fromJson(json, new TypeToken<TreeMap<String, Player>>() {}.getType());
-            if (data != null) players = data;
+            if (Files.exists(file)) {
+                String json = Files.readString(file, StandardCharsets.UTF_8);
+                Map<String, Player> data = gson.fromJson(json, new TypeToken<TreeMap<String, Player>>() {}.getType());
+                if (data != null) players = data;
+            }
+            if (Files.exists(historyFile)) {
+                String json = Files.readString(historyFile, StandardCharsets.UTF_8);
+                List<Game> data = gson.fromJson(json, new TypeToken<ArrayList<Game>>() {}.getType());
+                if (data != null) history = data;
+            }
         } catch (IOException e) {
-            throw new IllegalStateException("Cannot read " + file, e);
+            throw new IllegalStateException("Cannot read the chess data", e);
         }
+    }
+
+    private void write(Path target, Object data) throws IOException {
+        Path temp = target.resolveSibling(target.getFileName() + ".tmp");
+        Files.writeString(temp, gson.toJson(data), StandardCharsets.UTF_8);
+        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private void save(CommandContext<ServerCommandSource> c) {
         try {
-            Path temp = file.resolveSibling("chesselo.json.tmp");
-            Files.writeString(temp, gson.toJson(players), StandardCharsets.UTF_8);
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+            write(file, players);
+            write(historyFile, history);
         } catch (IOException e) {
             c.getSource().sendError(Text.literal("Could not save ratings: " + e.getMessage()));
         }
