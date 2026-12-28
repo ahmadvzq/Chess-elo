@@ -9,9 +9,21 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.command.CommandSource;
+import net.minecraft.network.packet.s2c.play.ScoreboardDisplayS2CPacket;
+import net.minecraft.scoreboard.AbstractTeam;
+import net.minecraft.network.packet.s2c.play.ScoreboardObjectiveUpdateS2CPacket;
+import net.minecraft.network.packet.s2c.play.ScoreboardPlayerUpdateS2CPacket;
+import net.minecraft.scoreboard.Scoreboard;
+import net.minecraft.scoreboard.ScoreboardCriterion;
+import net.minecraft.scoreboard.ScoreboardObjective;
+import net.minecraft.scoreboard.ServerScoreboard;
 import net.minecraft.server.command.ServerCommandSource;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.stat.Stats;
 import net.minecraft.text.MutableText;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
@@ -23,10 +35,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 
 import static net.minecraft.server.command.CommandManager.argument;
 import static net.minecraft.server.command.CommandManager.literal;
@@ -58,15 +74,28 @@ public class ChessElo implements ModInitializer {
     private Map<String, Player> players = new TreeMap<>();
     private Map<String, Player> beforeLast; // for /elo undo
 
+    // sidebar: lines currently shown to each player, and players who hid it
+    private final Map<UUID, List<String>> shown = new HashMap<>();
+    private final Set<UUID> hidden = new HashSet<>();
+    private final ScoreboardObjective board = new ScoreboardObjective(new Scoreboard(), "chesselo_side",
+        ScoreboardCriterion.DUMMY, Text.literal("\u265a CHESS CLUB \u2654").formatted(Formatting.GOLD, Formatting.BOLD),
+        ScoreboardCriterion.RenderType.INTEGER);
+    private int ticks;
+
     @Override
     public void onInitialize() {
         load();
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (++ticks % 20 == 0) server.getPlayerManager().getPlayerList().forEach(this::updateBoard);
+        });
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> shown.remove(handler.player.getUuid()));
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> dispatcher.register(
             literal("elo")
                 .executes(c -> show(c, c.getSource().getPlayerOrThrow().getGameProfile().getName()))
                 .then(literal("show").then(playerArg("player")
                     .executes(c -> show(c, StringArgumentType.getString(c, "player")))))
                 .then(literal("top").executes(this::top))
+                .then(literal("board").executes(this::toggleBoard))
                 .then(literal("result").requires(s -> s.hasPermissionLevel(2))
                     .then(playerArg("white").then(playerArg("black")
                         .then(literal("white").executes(c -> result(c, 1.0)))
@@ -119,6 +148,84 @@ public class ChessElo implements ModInitializer {
         for (int i = 0; i < Math.min(10, list.size()); i++) {
             Formatting color = i < 3 ? podium[i] : Formatting.WHITE;
             reply(c, text("#" + (i + 1) + " ", color, Formatting.BOLD).append(list.get(i).line(color)));
+        }
+        return 1;
+    }
+
+    private List<String> boardLines(ServerPlayerEntity player) {
+        String name = player.getGameProfile().getName();
+        Player p = players.get(key(name));
+        int rating = p == null ? 1200 : p.rating;
+        String rank = p == null ? "-" : "#" + (1 + players.values().stream().filter(o -> o.rating > p.rating).count());
+        int seconds = player.getStatHandler().getStat(Stats.CUSTOM.getOrCreateStat(Stats.PLAY_TIME)) / 20;
+        String time = seconds / 3600 + "h " + seconds % 3600 / 60 + "m";
+
+        // every line must be different, so the blank ones use different color codes (15 lines max)
+        return List.of(
+            "\u00a78\u00a7m------------------",
+            "\u00a7e\u00a7lName:",
+            " \u00a7f\u00a7l" + name,
+            "\u00a71",
+            "\u00a7d\u00a7lRank:",
+            " " + title(player),
+            "\u00a72",
+            "\u00a7b\u00a7lElo: \u00a7a\u00a7l" + rating + " \u00a77(" + rank + ")",
+            "\u00a7a\u00a7lW " + (p == null ? 0 : p.wins) + "  \u00a7c\u00a7lL " + (p == null ? 0 : p.losses)
+                + "  \u00a77\u00a7lD " + (p == null ? 0 : p.draws),
+            "\u00a73",
+            "\u00a76\u00a7lPlay Time:",
+            " \u00a7f" + time,
+            "\u00a78\u00a7m------------------\u00a7r");
+    }
+
+    /** The rank is the player's vanilla /team. */
+    private static String title(ServerPlayerEntity player) {
+        AbstractTeam team = player.getScoreboardTeam();
+        if (team == null) return "\u00a77Player";
+        return switch (team.getName().toUpperCase(Locale.ROOT)) {
+            case "GM" -> "\u00a76\u00a7l\u265a GM";
+            case "IM" -> "\u00a7d\u00a7l\u265b IM";
+            case "FM" -> "\u00a7b\u00a7l\u265c FM";
+            case "CM" -> "\u00a7a\u00a7l\u265d CM";
+            case "VIP" -> "\u00a7e\u00a7l\u2605 VIP";
+            default -> "\u00a7f\u00a7l" + team.getName();
+        };
+    }
+
+    private void updateBoard(ServerPlayerEntity player) {
+        UUID id = player.getUuid();
+        if (hidden.contains(id)) return;
+        List<String> lines = boardLines(player);
+        List<String> old = shown.get(id);
+        if (lines.equals(old)) return;
+        if (old == null) {
+            player.networkHandler.sendPacket(new ScoreboardObjectiveUpdateS2CPacket(board, 0));
+            player.networkHandler.sendPacket(new ScoreboardDisplayS2CPacket(1, board)); // 1 = sidebar
+        } else {
+            for (String line : old) {
+                player.networkHandler.sendPacket(new ScoreboardPlayerUpdateS2CPacket(
+                    ServerScoreboard.UpdateMode.REMOVE, board.getName(), line, 0));
+            }
+        }
+        for (int i = 0; i < lines.size(); i++) {
+            player.networkHandler.sendPacket(new ScoreboardPlayerUpdateS2CPacket(
+                ServerScoreboard.UpdateMode.CHANGE, board.getName(), lines.get(i), lines.size() - i));
+        }
+        shown.put(id, lines);
+    }
+
+    private int toggleBoard(CommandContext<ServerCommandSource> c) throws CommandSyntaxException {
+        ServerPlayerEntity player = c.getSource().getPlayerOrThrow();
+        UUID id = player.getUuid();
+        if (hidden.remove(id)) {
+            updateBoard(player);
+            reply(c, text("Board shown.", Formatting.GREEN));
+        } else {
+            hidden.add(id);
+            if (shown.remove(id) != null) {
+                player.networkHandler.sendPacket(new ScoreboardObjectiveUpdateS2CPacket(board, 1));
+            }
+            reply(c, text("Board hidden.", Formatting.YELLOW));
         }
         return 1;
     }
