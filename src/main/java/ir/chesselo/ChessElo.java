@@ -9,10 +9,14 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.command.CommandSource;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.nbt.NbtCompound;
 import net.minecraft.network.packet.s2c.play.ScoreboardDisplayS2CPacket;
 import net.minecraft.scoreboard.AbstractTeam;
 import net.minecraft.network.packet.s2c.play.ScoreboardObjectiveUpdateS2CPacket;
@@ -22,8 +26,10 @@ import net.minecraft.scoreboard.ScoreboardCriterion;
 import net.minecraft.scoreboard.ScoreboardObjective;
 import net.minecraft.scoreboard.ServerScoreboard;
 import net.minecraft.scoreboard.Team;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.stat.Stats;
 import net.minecraft.text.MutableText;
 import net.minecraft.text.Text;
@@ -83,11 +89,23 @@ public class ChessElo implements ModInitializer {
         ScoreboardCriterion.RenderType.INTEGER);
     private int ticks;
 
+    // hall of fame: floating text made of invisible armor stands
+    private static final String WALL_TAG = "chesselo_wall";
+    private static final int WALL_LINES = 11; // title + top 10
+    private final Set<ArmorStandEntity> wall = new HashSet<>();
+
     @Override
     public void onInitialize() {
         load();
         ServerTickEvents.END_SERVER_TICK.register(server -> {
-            if (++ticks % 20 == 0) server.getPlayerManager().getPlayerList().forEach(this::updateBoard);
+            if (++ticks % 20 != 0) return;
+            server.getPlayerManager().getPlayerList().forEach(this::updateBoard);
+            updateWall(server);
+        });
+        ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+            if (entity instanceof ArmorStandEntity stand && stand.getScoreboardTags().contains(WALL_TAG)) {
+                wall.add(stand);
+            }
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> shown.remove(handler.player.getUuid()));
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> dispatcher.register(
@@ -97,6 +115,9 @@ public class ChessElo implements ModInitializer {
                     .executes(c -> show(c, StringArgumentType.getString(c, "player")))))
                 .then(literal("top").executes(this::top))
                 .then(literal("board").executes(this::toggleBoard))
+                .then(literal("wall").requires(s -> s.hasPermissionLevel(2))
+                    .executes(this::placeWall)
+                    .then(literal("remove").executes(this::removeWall)))
                 .then(literal("result").requires(s -> s.hasPermissionLevel(2))
                     .then(playerArg("white").then(playerArg("black")
                         .then(literal("white").executes(c -> result(c, 1.0)))
@@ -168,7 +189,7 @@ public class ChessElo implements ModInitializer {
             " \u00a7f\u00a7l" + name,
             "\u00a71",
             "\u00a7d\u00a7lRank:",
-            " " + title(player),
+            " " + title(player.getScoreboardTeam()),
             "\u00a72",
             "\u00a7b\u00a7lElo: \u00a7a\u00a7l" + rating + " \u00a77(" + rank + ")",
             "\u00a7a\u00a7lW " + (p == null ? 0 : p.wins) + "  \u00a7c\u00a7lL " + (p == null ? 0 : p.losses)
@@ -183,8 +204,7 @@ public class ChessElo implements ModInitializer {
      * The rank comes from the player's vanilla /team. GM, IM, FM, CM or VIP may appear anywhere
      * as a separate word in the team's id, display name or prefix.
      */
-    private static String title(ServerPlayerEntity player) {
-        AbstractTeam team = player.getScoreboardTeam();
+    private static String title(AbstractTeam team) {
         if (team == null) return "\u00a77Player";
         String names = team.getName();
         if (team instanceof Team t) {
@@ -234,6 +254,68 @@ public class ChessElo implements ModInitializer {
             }
             reply(c, text("Board hidden.", Formatting.YELLOW));
         }
+        return 1;
+    }
+
+    private void updateWall(MinecraftServer server) {
+        wall.removeIf(Entity::isRemoved);
+        if (wall.isEmpty()) return;
+        List<Player> list = new ArrayList<>(players.values());
+        list.sort(Comparator.comparingInt((Player p) -> p.rating).reversed());
+        for (ArmorStandEntity stand : wall) {
+            for (int i = 0; i < WALL_LINES; i++) {
+                if (stand.getScoreboardTags().contains(WALL_TAG + "_" + i)) {
+                    stand.setCustomName(wallLine(server, list, i));
+                }
+            }
+        }
+    }
+
+    private static Text wallLine(MinecraftServer server, List<Player> list, int line) {
+        if (line == 0) return text("\u265a HALL OF FAME \u2654", Formatting.GOLD, Formatting.BOLD);
+        Formatting color = line == 1 ? Formatting.GOLD : line == 2 ? Formatting.AQUA
+            : line == 3 ? Formatting.LIGHT_PURPLE : Formatting.WHITE;
+        if (line > list.size()) return text("#" + line + "  ---", Formatting.DARK_GRAY);
+        Player p = list.get(line - 1);
+        MutableText result = text("#" + line + "  ", color, Formatting.BOLD);
+        AbstractTeam team = server.getScoreboard().getPlayerTeam(p.name);
+        if (team != null) result.append(text(title(team) + " "));
+        return result.append(text(p.name, color, Formatting.BOLD))
+            .append(text("  " + p.rating, Formatting.GREEN, Formatting.BOLD));
+    }
+
+    private int placeWall(CommandContext<ServerCommandSource> c) throws CommandSyntaxException {
+        ServerPlayerEntity player = c.getSource().getPlayerOrThrow();
+        ServerWorld world = c.getSource().getWorld();
+        discardWall();
+        for (int i = 0; i < WALL_LINES; i++) {
+            ArmorStandEntity stand = new ArmorStandEntity(world,
+                player.getX(), player.getY() + 3.0 - i * 0.3, player.getZ());
+            NbtCompound nbt = stand.writeNbt(new NbtCompound());
+            nbt.putBoolean("Marker", true);
+            stand.readNbt(nbt);
+            stand.setInvisible(true);
+            stand.setNoGravity(true);
+            stand.setInvulnerable(true);
+            stand.setCustomNameVisible(true);
+            stand.addScoreboardTag(WALL_TAG);
+            stand.addScoreboardTag(WALL_TAG + "_" + i);
+            world.spawnEntity(stand);
+            wall.add(stand);
+        }
+        updateWall(c.getSource().getServer());
+        reply(c, text("Hall of fame placed here.", Formatting.GREEN));
+        return 1;
+    }
+
+    private void discardWall() {
+        wall.forEach(Entity::discard);
+        wall.clear();
+    }
+
+    private int removeWall(CommandContext<ServerCommandSource> c) {
+        discardWall();
+        reply(c, text("Hall of fame removed.", Formatting.YELLOW));
         return 1;
     }
 
