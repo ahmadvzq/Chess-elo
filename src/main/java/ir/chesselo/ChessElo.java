@@ -21,6 +21,10 @@ import net.minecraft.network.packet.s2c.play.ScoreboardDisplayS2CPacket;
 import net.minecraft.scoreboard.AbstractTeam;
 import net.minecraft.network.packet.s2c.play.ScoreboardObjectiveUpdateS2CPacket;
 import net.minecraft.network.packet.s2c.play.ScoreboardPlayerUpdateS2CPacket;
+import net.minecraft.network.packet.s2c.play.SubtitleS2CPacket;
+import net.minecraft.network.packet.s2c.play.TitleFadeS2CPacket;
+import net.minecraft.network.packet.s2c.play.TitleS2CPacket;
+import net.minecraft.particle.ParticleTypes;
 import net.minecraft.scoreboard.Scoreboard;
 import net.minecraft.scoreboard.ScoreboardCriterion;
 import net.minecraft.scoreboard.ScoreboardObjective;
@@ -30,6 +34,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.stat.Stats;
 import net.minecraft.text.MutableText;
 import net.minecraft.text.Text;
@@ -345,7 +351,39 @@ public class ChessElo implements ModInitializer {
             .append(text("  vs  ", Formatting.WHITE))
             .append(side(black, -delta, 1.0 - score));
         c.getSource().getServer().getPlayerManager().broadcast(message, false);
+        celebrate(c.getSource().getServer(), white, black, score);
         return 1;
+    }
+
+    /** Big title and sound for everyone, harmless particles around the winner. */
+    private static void celebrate(MinecraftServer server, Player white, Player black, double score) {
+        Player winner = score == 1.0 ? white : score == 0.0 ? black : null;
+        Text title = winner == null
+            ? text("DRAW", Formatting.GRAY, Formatting.BOLD)
+            : text("\u265a " + winner.name + " \u265a", Formatting.GOLD, Formatting.BOLD);
+        Text subtitle = winner == null
+            ? text(white.name + "  =  " + black.name, Formatting.WHITE)
+            : text("WINS!  " + winner.rating + " Elo", Formatting.GREEN, Formatting.BOLD);
+
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            player.networkHandler.sendPacket(new TitleFadeS2CPacket(10, 70, 20)); // ticks
+            player.networkHandler.sendPacket(new SubtitleS2CPacket(subtitle));
+            player.networkHandler.sendPacket(new TitleS2CPacket(title));
+            player.playSound(winner == null ? SoundEvents.ENTITY_PLAYER_LEVELUP
+                : SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundCategory.MASTER, 1.0f, 1.0f);
+        }
+
+        if (winner == null) return;
+        ServerPlayerEntity player = server.getPlayerManager().getPlayer(winner.name);
+        if (player == null) return; // winner is offline
+        ServerWorld world = (ServerWorld) player.world;
+        double x = player.getX(), y = player.getY(), z = player.getZ();
+        world.spawnParticles(ParticleTypes.TOTEM_OF_UNDYING, x, y + 1.0, z, 150, 0.5, 0.8, 0.5, 0.4);
+        world.spawnParticles(ParticleTypes.FIREWORK, x, y + 2.0, z, 80, 0.3, 0.3, 0.3, 0.15);
+        world.playSound(null, player.getBlockPos(), SoundEvents.ENTITY_FIREWORK_ROCKET_BLAST,
+            SoundCategory.PLAYERS, 1.5f, 1.0f);
+        world.playSound(null, player.getBlockPos(), SoundEvents.ENTITY_FIREWORK_ROCKET_TWINKLE,
+            SoundCategory.PLAYERS, 1.5f, 1.0f);
     }
 
     private int undo(CommandContext<ServerCommandSource> c) {
