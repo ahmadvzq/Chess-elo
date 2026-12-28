@@ -21,6 +21,7 @@ import net.minecraft.scoreboard.Scoreboard;
 import net.minecraft.scoreboard.ScoreboardCriterion;
 import net.minecraft.scoreboard.ScoreboardObjective;
 import net.minecraft.scoreboard.ServerScoreboard;
+import net.minecraft.scoreboard.Team;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.stat.Stats;
@@ -178,18 +179,24 @@ public class ChessElo implements ModInitializer {
             "\u00a78\u00a7m------------------\u00a7r");
     }
 
-    /** The rank is the player's vanilla /team. */
+    /**
+     * The rank comes from the player's vanilla /team. GM, IM, FM, CM or VIP may appear anywhere
+     * as a separate word in the team's id, display name or prefix.
+     */
     private static String title(ServerPlayerEntity player) {
         AbstractTeam team = player.getScoreboardTeam();
         if (team == null) return "\u00a77Player";
-        return switch (team.getName().toUpperCase(Locale.ROOT)) {
-            case "GM" -> "\u00a76\u00a7l\u265a GM";
-            case "IM" -> "\u00a7d\u00a7l\u265b IM";
-            case "FM" -> "\u00a7b\u00a7l\u265c FM";
-            case "CM" -> "\u00a7a\u00a7l\u265d CM";
-            case "VIP" -> "\u00a7e\u00a7l\u2605 VIP";
-            default -> "\u00a7f\u00a7l" + team.getName();
-        };
+        String names = team.getName();
+        if (team instanceof Team t) {
+            names += " " + t.getDisplayName().getString() + " " + t.getPrefix().getString();
+        }
+        List<String> words = List.of(names.replaceAll("\u00a7.", " ").toUpperCase(Locale.ROOT).split("[^A-Z]+"));
+        if (words.contains("GM")) return "\u00a76\u00a7l\u265a GM";   // gold
+        if (words.contains("IM")) return "\u00a7a\u00a7l\u265b IM";   // bright green
+        if (words.contains("FM")) return "\u00a79\u00a7l\u265c FM";   // blue
+        if (words.contains("CM")) return "\u00a7c\u00a7l\u265d CM";   // red
+        if (words.contains("VIP")) return "\u00a7b\u00a7l\u2666 VIP"; // diamond aqua
+        return "\u00a7f\u00a7l" + team.getName();
     }
 
     private void updateBoard(ServerPlayerEntity player) {
